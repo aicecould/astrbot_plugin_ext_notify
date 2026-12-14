@@ -1,0 +1,7 @@
+name: astrbot_plugin_ext_notify
+display_name: 外部消息接入
+author: aicecould
+version: "0.1.0"
+desc: 通用外部消息 HTTP 接入插件，支持 LLM 人格化转述与直接投递，并将通知纳入目标会话上下文。
+repo: https://github.com/aicecould/astrbot_plugin_ext_notify
+astrbot_version: ">=4.30.0,<5"
