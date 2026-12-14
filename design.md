@@ -37,7 +37,7 @@ astrbot_plugin_ext_notify/
 
 ### 3.1 路由与挂载
 
-- 插件内部调用：`context.register_web_api("/ext_notify/notify", self.handle_notify, ["POST"], "Receive external notification")`
+- 插件在 `initialize()` 中注册路由：`context.register_web_api("/ext_notify/notify", self.handle_notify, ["POST"], "Receive external notification")`
 - 实际对外端点（复用 AstrBot 现有 Dashboard/Open API 端口 `6185`）：
   ```text
   POST /api/v1/plugins/extensions/ext_notify/notify
@@ -132,7 +132,7 @@ Content-Type：`application/json`
    - 提取 `reply_text = (llm_resp.completion_text or "").strip()`，若为空则返回 `502` 且不发送、不写历史。
 4. **主动投递**：
    - 调用 `sent = await context.send_message(target_umo, MessageChain().message(reply_text))`。
-   - 若返回 `False` 或抛出异常（如 `weixin_oc` 的 `RuntimeError`），返回 `502` 且不写历史。
+   - 平台未匹配或 UMO 无效时返回 `503`，其他发送异常返回 `502`，均不写历史。
 5. **写入会话历史**：
    - 在会话锁保护下获取（或新建）目标会话当前 `cid`，调用 `context.conversations.add_message_pair(...)` 写入：
      - `user`: `[外部系统通知]\n{message}`
@@ -141,9 +141,9 @@ Content-Type：`application/json`
 ### 4.2 直接模式（`use_llm: false`）
 
 1. **不调用 LLM**，不依赖模型配置。
-2. **主动投递原文**：
+2. **主动投递原文（保留首尾空白）**：
    - 调用 `sent = await context.send_message(target_umo, MessageChain().message(message))`。
-   - 若返回 `False` 或抛出异常，返回 `502` 且不写历史。
+   - 平台未匹配或 UMO 无效时返回 `503`，其他发送异常返回 `502`，均不写历史。
 3. **写入会话历史**：
    - 在会话锁保护下获取（或新建）目标会话当前 `cid`，调用 `context.conversations.add_message_pair(...)` 写入配对记录：
      - `user`: `[外部系统通知（已直发）]\n{message}`
@@ -157,7 +157,7 @@ Content-Type：`application/json`
 - **主路径（软依赖核心锁）**：
   - 尝试导入 `astrbot.core.utils.session_lock.session_lock_manager`，通过 `async with session_lock_manager.acquire_lock(target_umo):` 与 AstrBot 原生 `NativeAgentSession` 共用同一把按 UMO 粒度的异步锁。
   - **锁粒度优化**：
-    - `max_context_messages == 0` 或直接模式：仅在「读取/创建 `cid` + `add_message_pair`」的毫秒级写库阶段持锁，不阻塞用户正常微信聊天，同时避免在微信对话执行中途推进 `leaf_event_id` 导致正常对话触发 `ConversationConflictError`。
+    - 直接模式和 `max_context_messages == 0` 的 LLM 模式在发送前获取会话锁，直到历史写入结束才释放。默认模式的模型生成在锁外进行。
     - `max_context_messages > 0` 的 LLM 模式：从读取历史开始持锁至写库完成，与原生对话保持同等快照一致性。
 - **降级路径（版本兼容兜底）**：
   - 若未来 AstrBot 版本调整内部路径导致无法导入 `session_lock_manager`，自动降级为插件内每 UMO `asyncio.Lock` 序列化并发 HTTP 请求，并对 `add_message_pair` 的 `ConversationConflictError` 执行最多 3 次短退避重试。

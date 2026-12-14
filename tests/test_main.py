@@ -170,6 +170,8 @@ class _FakeConversationManager:
     async def add_message_pair(
         self, cid: str, user_message: Any, assistant_message: Any
     ) -> None:
+        if cid not in self.conversations:
+            raise ValueError("Conversation not found")
         if self.always_fail:
             raise RuntimeError("db unavailable")
         if self.conflicts_before_success > 0:
@@ -268,10 +270,107 @@ class ExternalNotifyPluginTests(unittest.IsolatedAsyncioTestCase):
         api_web.request._json_body = None
 
     async def test_route_registration_and_terminate_cleanup(self) -> None:
+        self.assertEqual(self.ctx.registered_web_apis, [])
+        await self.plugin.initialize()
         self.assertEqual(len(self.ctx.registered_web_apis), 1)
         self.assertEqual(self.ctx.registered_web_apis[0][0], plugin_module.NOTIFY_ROUTE)
+        replacement = plugin_module.ExternalNotifyPlugin(self.ctx, self.config)
+        await replacement.initialize()
         await self.plugin.terminate()
+        self.assertEqual(len(self.ctx.registered_web_apis), 1)
+        self.assertEqual(self.ctx.registered_web_apis[0][1], replacement.handle_notify)
+        await replacement.terminate()
         self.assertEqual(self.ctx.registered_web_apis, [])
+
+    async def test_non_ascii_token(self) -> None:
+        self.config["extra_token"] = "测试令牌"
+        api_web.request._json_body = {"message": "hello", "use_llm": False}
+        for token, expected in [("wrong", 401), ("测试令牌", 200)]:
+            api_web.request.headers = {"X-Notify-Token": token}
+            self.assertEqual((await self.plugin.handle_notify()).status_code, expected)
+
+    async def test_direct_mode_preserves_whitespace(self) -> None:
+        raw = "  日志\n    code\t\n"
+        api_web.request._json_body = {"message": raw, "use_llm": False}
+        _, body = _resp_status_and_body(await self.plugin.handle_notify())
+        self.assertEqual(body["data"]["sent_message"], raw)
+        self.assertEqual(self.ctx.sent_messages[0][1].chain, [raw])
+        _, user, assistant = self.ctx.conversations.added_pairs[0]
+        self.assertEqual(user.content[0].text, f"[外部系统通知（已直发）]\n{raw}")
+        self.assertEqual(assistant.content[0].text, raw)
+
+    async def test_busy_session_delays_delivery(self) -> None:
+        for use_llm in (False, True):
+            with self.subTest(use_llm=use_llm):
+                self.ctx.sent_messages.clear()
+                api_web.request._json_body = {"message": "等待", "use_llm": use_llm}
+                async with self.plugin._acquire_session_lock(self.umo):
+                    task = asyncio.create_task(self.plugin.handle_notify())
+                    await asyncio.sleep(0)
+                    self.assertFalse(task.done())
+                    self.assertEqual(self.ctx.sent_messages, [])
+                    self.assertEqual(len(self.ctx.llm_calls), int(use_llm))
+                response = await asyncio.wait_for(task, timeout=1)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(len(self.ctx.sent_messages), 1)
+
+    async def test_lock_scope_by_mode(self) -> None:
+        events = []
+
+        @asynccontextmanager
+        async def lock(umo):
+            events.append("enter")
+            try:
+                yield
+            finally:
+                events.append("exit")
+
+        def track(name, original):
+            async def tracked(*args, **kwargs):
+                events.append(name)
+                return await original(*args, **kwargs)
+            return tracked
+
+        self.plugin._acquire_session_lock = lock
+        self.ctx.llm_generate = track("generate", self.ctx.llm_generate)
+        self.ctx.send_message = track("send", self.ctx.send_message)
+        manager = self.ctx.conversations
+        manager.add_message_pair = track("save", manager.add_message_pair)
+        manager.get_conversation = track("read", manager.get_conversation)
+        for use_llm, limit, prefix in [
+            (False, 0, ["enter"]),
+            (True, 0, ["generate", "enter"]),
+            (True, 2, ["enter", "read", "generate"]),
+        ]:
+            with self.subTest(use_llm=use_llm, limit=limit):
+                events.clear()
+                self.config["max_context_messages"] = limit
+                api_web.request._json_body = {"message": "测试", "use_llm": use_llm}
+                self.assertEqual((await self.plugin.handle_notify()).status_code, 200)
+                self.assertEqual(events, prefix + ["send", "save", "exit"])
+
+    async def test_llm_error_releases_lock_without_sending(self) -> None:
+        self.config["max_context_messages"] = 2
+        api_web.request._json_body = {"message": "测试"}
+        self.ctx.llm_reply_text = "  "
+        for error in (RuntimeError("unavailable"), None):
+            self.ctx.llm_exc = error
+            response = await asyncio.wait_for(self.plugin.handle_notify(), timeout=1)
+            self.assertEqual(response.status_code, 502)
+        self.assertEqual(self.ctx.sent_messages, [])
+        self.assertEqual(self.ctx.conversations.added_pairs, [])
+        self.ctx.llm_reply_text = "恢复"
+        response = await asyncio.wait_for(self.plugin.handle_notify(), timeout=1)
+        self.assertEqual(response.status_code, 200)
+
+    async def test_send_failure_releases_lock(self) -> None:
+        for use_llm in (False, True):
+            api_web.request._json_body = {"message": "测试", "use_llm": use_llm}
+            for error, expected in [(RuntimeError(), 502), (ValueError(), 503), (None, 200)]:
+                self.ctx.send_exc = error
+                response = await asyncio.wait_for(self.plugin.handle_notify(), timeout=1)
+                self.assertEqual(response.status_code, expected)
+        self.assertEqual(len(self.ctx.conversations.added_pairs), 2)
 
     async def test_extra_token_validation(self) -> None:
         self.config["extra_token"] = "secret-123"
@@ -414,6 +513,16 @@ class ExternalNotifyPluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertTrue(body["data"]["conversation_id"].startswith("cid-new-"))
         self.assertTrue(body["data"]["history_saved"])
+
+    async def test_stale_selection_recovers_without_resending(self) -> None:
+        self.ctx.conversations.curr_cid = "deleted"
+        api_web.request._json_body = {"message": "通知", "use_llm": False}
+        _, body = _resp_status_and_body(await self.plugin.handle_notify())
+        self.assertTrue(body["data"]["history_saved"])
+        self.assertEqual(len(self.ctx.sent_messages), 1)
+        self.assertEqual(len(self.ctx.conversations.added_pairs), 1)
+        self.assertEqual(body["data"]["conversation_id"], self.ctx.conversations.curr_cid)
+        self.assertNotEqual(body["data"]["conversation_id"], "deleted")
 
     async def test_conflict_retry_succeeds(self) -> None:
         self.ctx.conversations.conflicts_before_success = 2

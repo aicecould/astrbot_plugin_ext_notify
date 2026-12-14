@@ -6,7 +6,7 @@ import hmac
 import json
 import zoneinfo
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 from astrbot.api import AstrBotConfig, logger
@@ -173,9 +173,8 @@ class ExternalNotifyPlugin(Star):
         super().__init__(context)
         self.config: AstrBotConfig | dict[str, Any] = config if config is not None else {}
         self._fallback_locks: dict[str, asyncio.Lock] = {}
-        self._register_web_route()
 
-    def _register_web_route(self) -> None:
+    async def initialize(self) -> None:
         self.context.register_web_api(
             NOTIFY_ROUTE,
             self.handle_notify,
@@ -186,9 +185,6 @@ class ExternalNotifyPlugin(Star):
             "ext_notify: registered Web API POST /api/v1/plugins/extensions%s",
             NOTIFY_ROUTE,
         )
-
-    async def initialize(self) -> None:
-        self._register_web_route()
 
     async def terminate(self) -> None:
         self.context.registered_web_apis[:] = [
@@ -223,7 +219,7 @@ class ExternalNotifyPlugin(Star):
         provided = str(request.headers.get(EXTRA_TOKEN_HEADER, "")).strip()
         if not provided:
             return False
-        return hmac.compare_digest(provided, expected)
+        return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
 
     async def _resolve_persona(self, umo: str, session_cfg: Any) -> Any | None:
         agent_cfg = session_cfg.get("agent", {}) if isinstance(session_cfg, dict) else {}
@@ -342,20 +338,24 @@ class ExternalNotifyPlugin(Star):
                 cid = await conv_mgr.get_curr_conversation_id(umo)
                 if not cid:
                     cid = await conv_mgr.new_conversation(umo)
-                else:
-                    conv = await conv_mgr.get_conversation(
-                        umo, cid, create_if_not_exists=True
-                    )
-                    if conv is not None and getattr(conv, "cid", None):
-                        cid = conv.cid
 
-                await conv_mgr.add_message_pair(
-                    cid=cid,
-                    user_message=UserMessageSegment(content=[TextPart(text=user_text)]),
-                    assistant_message=AssistantMessageSegment(
+                pair = {
+                    "user_message": UserMessageSegment(content=[TextPart(text=user_text)]),
+                    "assistant_message": AssistantMessageSegment(
                         content=[TextPart(text=assistant_text)]
                     ),
-                )
+                }
+                try:
+                    await conv_mgr.add_message_pair(cid=cid, **pair)
+                except ValueError:
+                    # AstrBot 4.30.4 raises ValueError for a stale selection.
+                    # Only load the conversation on failure to confirm it is missing.
+                    if await conv_mgr.get_conversation(umo, cid) is not None:
+                        raise
+                    if await conv_mgr.get_curr_conversation_id(umo) != cid:
+                        raise
+                    cid = await conv_mgr.new_conversation(umo)
+                    await conv_mgr.add_message_pair(cid=cid, **pair)
                 return cid, True
             except Exception as exc:  # noqa: BLE001
                 if _is_conflict_error(exc) and attempt + 1 < HISTORY_WRITE_MAX_RETRIES:
@@ -388,7 +388,6 @@ class ExternalNotifyPlugin(Star):
             return error_response(
                 "'message' must be a non-empty string", status_code=400
             )
-        message = raw_message.strip()
 
         use_llm = payload.get("use_llm", True)
         if not isinstance(use_llm, bool):
@@ -412,16 +411,22 @@ class ExternalNotifyPlugin(Star):
             )
 
         if not use_llm:
-            return await self._handle_direct_mode(target_umo, message)
-        return await self._handle_llm_mode(target_umo, message)
+            async with self._acquire_session_lock(target_umo):
+                return await self._deliver_and_persist(
+                    target_umo, "direct", f"{DIRECT_USER_PREFIX}\n{raw_message}", raw_message
+                )
+        return await self._handle_llm_mode(target_umo, raw_message.strip())
 
-    async def _handle_direct_mode(self, target_umo: str, message: str):
+    async def _deliver_and_persist(
+        self, target_umo: str, mode: str, user_text: str, sent_text: str
+    ):
+        """Caller holds the session lock across delivery and history persistence."""
         try:
-            sent = await self._deliver_to_session(target_umo, message)
+            sent = await self._deliver_to_session(target_umo, sent_text)
         except ValueError as exc:
             return error_response(f"Invalid target UMO: {exc}", status_code=503)
         except Exception as exc:  # noqa: BLE001
-            logger.exception("ext_notify: failed to send direct message to %s", target_umo)
+            logger.exception("ext_notify: failed to send message to %s", target_umo)
             return error_response(
                 f"Failed to deliver message: {exc}", status_code=502
             )
@@ -432,66 +437,20 @@ class ExternalNotifyPlugin(Star):
                 status_code=503,
             )
 
-        history_user_text = f"{DIRECT_USER_PREFIX}\n{message}"
-        async with self._acquire_session_lock(target_umo):
-            cid, history_saved = await self._persist_history_pair(
-                target_umo, history_user_text, message
-            )
-
+        cid, history_saved = await self._persist_history_pair(
+            target_umo, user_text, sent_text
+        )
         return json_response(
             {
                 "status": "ok",
                 "data": {
-                    "mode": "direct",
-                    "sent_message": message,
+                    "mode": mode,
+                    "sent_message": sent_text,
                     "conversation_id": cid,
                     "history_saved": history_saved,
                 },
             }
         )
-
-    async def _generate_and_deliver_llm(
-        self,
-        target_umo: str,
-        provider_id: str,
-        history_user_text: str,
-        max_context_messages: int,
-    ) -> tuple[str | None, Any | None]:
-        try:
-            reply_text = await self._generate_llm_message(
-                target_umo,
-                provider_id,
-                history_user_text,
-                max_context_messages,
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("ext_notify: LLM generation failed")
-            return None, error_response(
-                f"LLM generation failed: {exc}", status_code=502
-            )
-
-        if not reply_text:
-            return None, error_response("LLM returned an empty reply", status_code=502)
-
-        try:
-            sent = await self._deliver_to_session(target_umo, reply_text)
-        except ValueError as exc:
-            return None, error_response(f"Invalid target UMO: {exc}", status_code=503)
-        except Exception as exc:  # noqa: BLE001
-            logger.exception(
-                "ext_notify: failed to deliver LLM message to %s", target_umo
-            )
-            return None, error_response(
-                f"Failed to deliver message: {exc}", status_code=502
-            )
-
-        if not sent:
-            return None, error_response(
-                f"Target platform adapter not found for '{target_umo}'",
-                status_code=503,
-            )
-
-        return reply_text, None
 
     async def _handle_llm_mode(self, target_umo: str, message: str):
         try:
@@ -509,41 +468,24 @@ class ExternalNotifyPlugin(Star):
         history_user_text = f"{LLM_USER_PREFIX}\n{message}"
         max_context_messages = self._get_max_context_messages()
 
-        if max_context_messages > 0:
-            async with self._acquire_session_lock(target_umo):
-                reply_text, err = await self._generate_and_deliver_llm(
-                    target_umo,
-                    provider_id,
-                    history_user_text,
-                    max_context_messages,
-                )
-                if err is not None or reply_text is None:
-                    return err
-                cid, history_saved = await self._persist_history_pair(
-                    target_umo, history_user_text, reply_text
-                )
-        else:
-            reply_text, err = await self._generate_and_deliver_llm(
-                target_umo,
-                provider_id,
-                history_user_text,
-                0,
-            )
-            if err is not None or reply_text is None:
-                return err
-            async with self._acquire_session_lock(target_umo):
-                cid, history_saved = await self._persist_history_pair(
-                    target_umo, history_user_text, reply_text
-                )
+        # Only generation that reads history needs to hold the lock early.
+        async with AsyncExitStack() as stack:
+            if max_context_messages > 0:
+                await stack.enter_async_context(self._acquire_session_lock(target_umo))
 
-        return json_response(
-            {
-                "status": "ok",
-                "data": {
-                    "mode": "llm",
-                    "sent_message": reply_text,
-                    "conversation_id": cid,
-                    "history_saved": history_saved,
-                },
-            }
-        )
+            try:
+                reply_text = await self._generate_llm_message(
+                    target_umo, provider_id, history_user_text, max_context_messages
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("ext_notify: LLM generation failed")
+                return error_response(f"LLM generation failed: {exc}", status_code=502)
+
+            if not reply_text:
+                return error_response("LLM returned an empty reply", status_code=502)
+
+            if max_context_messages == 0:
+                await stack.enter_async_context(self._acquire_session_lock(target_umo))
+            return await self._deliver_and_persist(
+                target_umo, "llm", history_user_text, reply_text
+            )
